@@ -1,0 +1,6 @@
+{
+  "id": "youtube",
+  "name": "YouTube Music",
+  "description": "Music from YouTube Music, played through this source. Asks YouTube's player API directly, nothing to install (approach from Riff).",
+  "folder": false
+}
