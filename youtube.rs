@@ -14,7 +14,7 @@ pub mod manifest {
     pub const NAME: &str = "YouTube Music";
     pub const SHORT: &str = "YTM";
     pub const DESCRIPTION: &str = "Music from YouTube Music, played through this source. Asks YouTube's player API directly, nothing to install (approach from Riff).";
-    pub const FEATURES: &[&str] = &["search", "home", "album", "artist", "playlist", "radio", "suggest", "lookup"];
+    pub const FEATURES: &[&str] = &["search", "home", "album", "artist", "playlist", "radio", "suggest", "lookup", "import"];
     /// (codec, bitrate in kbps)
     pub const FORMATS: &[(&str, Option<u32>)] = &[("aac", Some(128))];
     /// Whether this source can run as a Cloudflare Worker.
@@ -758,20 +758,532 @@ pub mod catalog {
         Err(Error::unsupported())
     }
 
-    pub async fn import(_cx: &Ctx<'_>, _link: &str) -> Result<Value> {
+    pub async fn import(_cx: &Ctx<'_>, link: &str) -> Result<Value> {
+        read_link(link).await
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    async fn read_link(link: &str) -> Result<Value> {
+        import::read(link).await
+    }
+
+    // The Worker build reads no foreign pages
+    #[cfg(target_arch = "wasm32")]
+    async fn read_link(_link: &str) -> Result<Value> {
         Err(Error::unsupported())
     }
 
+    /// The video ID of a YouTube watch link.
+    fn video_of(link: &str) -> Option<&str> {
+        let rest = ["https://music.youtube.com/watch?v=", "https://www.youtube.com/watch?v=", "https://youtube.com/watch?v=", "https://youtu.be/"].iter().find_map(|p| link.strip_prefix(p))?;
+        rest.split(['&', '?', '#']).next().filter(|v| valid_video_id(v))
+    }
+
     pub async fn lookup(cx: &Ctx<'_>, want: &Value) -> Result<Option<Value>> {
-        if let Some(yt) = want["ytId"].as_str().filter(|v| valid_video_id(v)) {
+        let yt = want["ytId"].as_str().filter(|v| valid_video_id(v)).or_else(|| want["link"].as_str().and_then(video_of));
+        if let Some(yt) = yt {
             return Ok(track(cx, yt).await.ok().map(|r| r["track"].clone()));
         }
+        let mut want = want.clone();
+        // Only a link: read title and artist from the service it points to
+        if s(&want["title"]).is_empty()
+            && let Some(link) = want["link"].as_str().map(String::from)
+        {
+            let Ok(found) = read_link(&link).await else { return Ok(None) };
+            let song = &found["tracks"][0];
+            for k in ["title", "artists", "duration", "isrc"] {
+                if !song[k].is_null() && song[k] != 0 {
+                    want[k] = song[k].clone();
+                }
+            }
+        }
+        let want = &want;
         let title = s(&want["title"]);
         if title.is_empty() {
             return Ok(None);
         }
         let r = search_cached(format!("{title} {}", primary_artist(want)).trim()).await?;
         Ok(arr(&r["tracks"]).iter().find(|t| same_track(t, want)).cloned())
+    }
+
+    /// Songs of a playlist, album or song on Spotify, Deezer, YouTube (Music), Apple Music or SoundCloud.
+    /// The idea is idonthavespotify's: read the service's public pages and APIs without a login. Only links of
+    /// the hosts below are accepted, and every request goes to an address built here from the IDs in the link,
+    /// never to the link itself. Songs of other services keep their own link as `origin` (and as ID): the
+    /// player finds them on the sources that play with `lookup`.
+    /// Songs behind links of other services (same code as the `import` module of the Spotify source).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) mod import {
+        use super::*;
+
+        /// HTTP like a browser: some of these pages answer other clients with nothing.
+        mod web {
+            use super::*;
+
+            pub async fn get(url: &str, headers: &[(&str, &str)]) -> Result<String> {
+                static C: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+                let c = C.get_or_init(|| {
+                    reqwest::Client::builder()
+                        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36")
+                        .timeout(std::time::Duration::from_secs(15))
+                        .build()
+                        .expect("HTTP client")
+                });
+                let host = url.split('/').nth(2).unwrap_or("");
+                let fail = |e: reqwest::Error| Error::upstream(format!("{host}: {e}"));
+                let mut rb = c.get(url).header("Accept-Language", "en");
+                for (k, v) in headers {
+                    rb = rb.header(*k, *v);
+                }
+                let r = rb.send().await.map_err(fail)?;
+                match r.status().as_u16() {
+                    404 => Err(Error::not_found("page")),
+                    s if !(200..300).contains(&s) => Err(Error::upstream(format!("{host}: HTTP {s}"))),
+                    _ => r.text().await.map_err(fail),
+                }
+            }
+
+            pub async fn get_json(url: &str, headers: &[(&str, &str)]) -> Result<Value> {
+                serde_json::from_str(&get(url, headers).await?).map_err(|e| Error::upstream(e.to_string()))
+            }
+
+            /// The text between `start` and the next `end` after it.
+            pub fn between<'a>(s: &'a str, start: &str, end: &str) -> Option<&'a str> {
+                let from = s.find(start)? + start.len();
+                let len = s[from..].find(end)?;
+                Some(&s[from..from + len])
+            }
+        }
+
+    const KINDS: &[&str] = &["track", "album", "artist", "playlist"];
+    /// `(kind, id)` of an open.spotify.com link or a `spotify:` URI, `None` for anything else.
+    /// Only such IDs ever reach Spotify.
+    pub(crate) fn parse_spotify(input: &str) -> Option<(String, String)> {
+        let s = input.trim();
+        if let Some(rest) = s.strip_prefix("spotify:") {
+            let (kind, id) = rest.split_once(':')?;
+            return (KINDS.contains(&kind) && valid_id(id)).then(|| (kind.to_string(), id.to_string()));
+        }
+        let lower = s.to_ascii_lowercase();
+        let skip = ["https://", "http://"].iter().find(|p| lower.starts_with(*p)).map_or(0, |p| p.len());
+        if !lower[skip..].starts_with("open.spotify.com/") {
+            return None;
+        }
+        let rest = &s[skip + "open.spotify.com/".len()..];
+        let intl = |seg: &str| {
+            let seg = seg.to_ascii_lowercase();
+            let Some(code) = seg.strip_prefix("intl-") else { return false };
+            let two = |p: &str| p.len() == 2 && p.chars().all(|c| c.is_ascii_lowercase());
+            code.split_once('-').map_or(two(code), |(a, b)| two(a) && two(b))
+        };
+        let rest = rest.split_once('/').filter(|(seg, _)| intl(seg)).map_or(rest, |(_, after)| after);
+        let (kind, after) = rest.split_once('/')?;
+        let kind = kind.to_ascii_lowercase();
+        let id = after.get(..22)?;
+        let tail = &after[22..];
+        (KINDS.contains(&kind.as_str()) && valid_id(id) && (tail.is_empty() || tail.starts_with(['/', '?', '#']))).then(|| (kind, id.to_string()))
+    }
+    fn valid_id(id: &str) -> bool {
+        id.len() == 22 && id.chars().all(|c| c.is_ascii_alphanumeric())
+    }
+
+        /// Most songs of one list.
+        pub const MAX_ITEMS: usize = 500;
+        // Short links that only redirect to one of the hosts below
+        const SHORT: &[&str] = &["link.deezer.com", "deezer.page.link", "on.soundcloud.com"];
+
+        #[derive(Debug, PartialEq)]
+        pub enum Ref {
+            Spotify { kind: String, id: String },
+            Deezer { kind: String, id: String },
+            Youtube { playlist: bool, id: String },
+            Apple { kind: String, id: String, country: String },
+            Soundcloud { path: String },
+            Tidal { id: String },
+            Bandcamp { host: String, slug: String },
+            Jiosaavn { token: String },
+            Short { url: String },
+        }
+
+        fn segment(s: &str) -> bool {
+            (1..=100).contains(&s.len()) && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        }
+
+        fn digits(s: &str) -> bool {
+            (1..=20).contains(&s.len()) && s.chars().all(|c| c.is_ascii_digit())
+        }
+
+        /// What a link points to, `None` for anything but the supported services.
+        pub fn parse_link(input: &str) -> Option<Ref> {
+            if let Some((kind, id)) = parse_spotify(input) {
+                return Some(Ref::Spotify { kind, id });
+            }
+            let input = input.trim();
+            let full = if input.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("http://")) || input.get(..8).is_some_and(|p| p.eq_ignore_ascii_case("https://")) { input.to_string() } else { format!("https://{input}") };
+            let u = reqwest::Url::parse(&full).ok()?;
+            if !matches!(u.scheme(), "http" | "https") || !u.username().is_empty() || u.password().is_some() || u.port().is_some() {
+                return None;
+            }
+            let host = u.host_str()?.to_lowercase();
+            let host = host.strip_prefix("www.").or_else(|| host.strip_prefix("m.")).unwrap_or(&host).to_string();
+            let parts: Vec<&str> = u.path().split('/').filter(|p| !p.is_empty()).collect();
+            let param = |k: &str| u.query_pairs().find(|(n, _)| n == k).map(|(_, v)| v.into_owned());
+            let at = |i: usize| parts.get(i).copied().unwrap_or("");
+            if SHORT.contains(&host.as_str()) {
+                return (!parts.is_empty() && parts.iter().all(|p| segment(p))).then(|| Ref::Short { url: format!("https://{host}/{}", parts.join("/")) });
+            }
+            match host.as_str() {
+                "deezer.com" => {
+                    // /[lang/](playlist|album|track)/<id>[/]
+                    let path = u.path().strip_suffix('/').unwrap_or(u.path());
+                    let segs: Vec<&str> = path.split('/').skip(1).collect();
+                    let lang = |s: &str| {
+                        let two = |p: &str| p.len() == 2 && p.chars().all(|c| c.is_ascii_lowercase());
+                        s.split_once('-').map_or(two(s), |(a, b)| two(a) && two(b))
+                    };
+                    let segs = if segs.len() == 3 && lang(segs[0]) { &segs[1..] } else { &segs[..] };
+                    match segs {
+                        [kind @ ("playlist" | "album" | "track"), id] if digits(id) => Some(Ref::Deezer { kind: kind.to_string(), id: id.to_string() }),
+                        _ => None,
+                    }
+                }
+                "youtube.com" | "music.youtube.com" | "youtu.be" => {
+                    let v = if host == "youtu.be" {
+                        at(0).to_string()
+                    } else if at(0) == "watch" {
+                        param("v").unwrap_or_default()
+                    } else if at(0) == "shorts" {
+                        at(1).to_string()
+                    } else {
+                        String::new()
+                    };
+                    // Mixes (RD…) are made per viewer and have no playlist page
+                    if let Some(list) = param("list").filter(|l| segment(l) && !l.starts_with("RD"))
+                        && (at(0) == "playlist" || v.is_empty())
+                    {
+                        return Some(Ref::Youtube { playlist: true, id: list });
+                    }
+                    (v.len() == 11 && segment(&v)).then_some(Ref::Youtube { playlist: false, id: v })
+                }
+                "music.apple.com" if at(0).len() == 2 && at(0).chars().all(|c| c.is_ascii_lowercase()) => {
+                    // /us/album/<slug>/<id>?i=<song id>, /us/song/<slug>/<id>, /us/playlist/<slug>/pl.<id> (the slug may be missing)
+                    let country = at(0).to_string();
+                    let id = parts.get(3).or(parts.get(2)).copied().unwrap_or("");
+                    let kind = at(1);
+                    if let Some(song) = param("i").filter(|s| kind == "album" && digits(s)) {
+                        return Some(Ref::Apple { kind: "song".into(), id: song, country });
+                    }
+                    if matches!(kind, "album" | "song") && digits(id) {
+                        return Some(Ref::Apple { kind: kind.into(), id: id.into(), country });
+                    }
+                    let pl = id.strip_prefix("pl.").is_some_and(|r| (1..=100).contains(&r.len()) && r.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'));
+                    (kind == "playlist" && pl).then(|| Ref::Apple { kind: "playlist".into(), id: id.into(), country })
+                }
+                "soundcloud.com" if (parts.len() == 2 || (parts.len() == 3 && at(1) == "sets")) && parts.iter().all(|p| segment(p)) => {
+                    (!["discover", "search", "you", "stream"].contains(&at(0))).then(|| Ref::Soundcloud { path: parts.join("/") })
+                }
+                // Songs only for the next three; /browse/track/<id> and /track/<id>
+                "tidal.com" | "listen.tidal.com" => {
+                    let i = usize::from(at(0) == "browse");
+                    (at(i) == "track" && digits(at(i + 1))).then(|| Ref::Tidal { id: at(i + 1).into() })
+                }
+                h if h.strip_suffix(".bandcamp.com").is_some_and(segment) && at(0) == "track" && segment(at(1)) => {
+                    Some(Ref::Bandcamp { host: h.into(), slug: at(1).into() })
+                }
+                "jiosaavn.com" if at(0) == "song" => {
+                    let token = at(2);
+                    // Tokens may contain `,` besides letters, digits, `_` and `-`
+                    (!token.is_empty() && token.len() <= 40 && token.chars().all(|c| c.is_ascii_alphanumeric() || "_-,".contains(c))).then(|| Ref::Jiosaavn { token: token.into() })
+                }
+                _ => None,
+            }
+        }
+
+        fn unescape(s: &str) -> String {
+            s.replace("&quot;", "\"").replace("&#34;", "\"").replace("&#39;", "'").replace("&#x27;", "'").replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&")
+        }
+
+        /// Content of a page's `og:<name>` meta tag.
+        fn og(html: &str, name: &str) -> Option<String> {
+            web::between(html, &format!("property=\"og:{name}\" content=\""), "\"").map(|v| unescape(v.trim())).filter(|v| !v.is_empty())
+        }
+
+        /// TIDAL's `og:title` is "Artist - Title".
+        pub fn parse_tidal(html: &str, link: &str) -> Result<Value> {
+            let full = og(html, "title").ok_or_else(|| Error::not_found("songs"))?;
+            let (artist, title) = full.split_once(" - ").unwrap_or(("", &full));
+            Ok(list(title, og(html, "image"), vec![item(title, artist, None, None, None, Some(link))], false))
+        }
+
+        /// Bandcamp's `og:title` is "Title, by Artist".
+        pub fn parse_bandcamp(html: &str, link: &str) -> Result<Value> {
+            let full = og(html, "title").ok_or_else(|| Error::not_found("songs"))?;
+            let (title, artist) = full.rsplit_once(", by ").unwrap_or((&full, ""));
+            Ok(list(title, og(html, "image"), vec![item(title, artist, None, None, None, Some(link))], false))
+        }
+
+        /// Answer of JioSaavn's `webapi.get` for one song.
+        pub fn parse_jiosaavn(data: &Value, link: &str) -> Result<Value> {
+            let song = std::iter::once(data)
+                .chain(data.as_object().into_iter().flat_map(|m| m.values()))
+                .find(|v| v["song"].is_string())
+                .ok_or_else(|| Error::not_found("songs"))?;
+            let text = |k: &str| unescape(song[k].as_str().unwrap_or(""));
+            let (title, artists) = (text("song"), text("primary_artists"));
+            let dur = song["duration"].as_str().and_then(|d| d.parse().ok()).or(song["duration"].as_u64());
+            let artist = artists.split(", ").next().unwrap_or("");
+            Ok(list(&title, song["image"].as_str().map(String::from), vec![item(&title, artist, Some(&text("album")), dur, None, Some(link))], false))
+        }
+
+        /// A song of another service as a track; its own link is its ID and `origin`.
+        pub fn item(title: &str, artist: &str, album: Option<&str>, dur: Option<u64>, isrc: Option<&str>, link: Option<&str>) -> Value {
+            let link = link.filter(|l| l.starts_with("https://"));
+            let mut t = json!({ "id": link.unwrap_or(title), "type": "track", "title": title, "artists": [{ "name": artist }], "duration": dur.unwrap_or(0) });
+            if let Some(a) = album.filter(|a| !a.is_empty()) {
+                t["album"] = json!({ "title": a });
+            }
+            if let Some(i) = isrc.filter(|i| !i.is_empty()) {
+                t["isrc"] = i.into();
+            }
+            if let Some(l) = link {
+                t["origin"] = l.into();
+            }
+            t
+        }
+
+        fn list(title: &str, cover: Option<String>, tracks: Vec<Value>, truncated: bool) -> Value {
+            let mut v = json!({ "title": title, "tracks": tracks, "truncated": truncated });
+            if let Some(c) = cover {
+                v["cover"] = c.into();
+            }
+            v
+        }
+
+        /// `GET /import`: `{title, cover, tracks, truncated}`, 404 for links of other hosts or empty lists.
+        pub async fn read(input: &str) -> Result<Value> {
+            let mut r = parse_link(input).ok_or_else(|| Error::not_found("link"))?;
+            if let Ref::Short { url } = &r {
+                let c = reqwest::Client::builder().user_agent("MuzicStream-Source/1.0").redirect(reqwest::redirect::Policy::none()).build().map_err(|e| Error::new(500, e.to_string()))?;
+                let res = c.get(url).send().await.map_err(|e| Error::upstream(format!("short link: {e}")))?;
+                let location = res.headers().get("location").and_then(|l| l.to_str().ok()).unwrap_or("");
+                // One redirect only, and it must lead to a supported link again
+                r = parse_link(location).filter(|r| !matches!(r, Ref::Short { .. })).ok_or_else(|| Error::not_found("link"))?;
+            }
+            let mut out = match r {
+                Ref::Spotify { kind, id } => spotify(&kind, &id).await?,
+                Ref::Deezer { kind, id } => deezer(&kind, &id).await?,
+                Ref::Youtube { playlist, id } => youtube(playlist, &id).await?,
+                Ref::Apple { kind, id, country } => apple(&kind, &id, &country).await?,
+                Ref::Soundcloud { path } => parse_soundcloud(&web::get(&format!("https://soundcloud.com/{path}"), &[]).await?)?,
+                Ref::Tidal { id } => {
+                    let link = format!("https://tidal.com/browse/track/{id}");
+                    parse_tidal(&web::get(&link, &[]).await?, &link)?
+                }
+                Ref::Bandcamp { host, slug } => {
+                    let link = format!("https://{host}/track/{slug}");
+                    parse_bandcamp(&web::get(&link, &[]).await?, &link)?
+                }
+                Ref::Jiosaavn { token } => {
+                    let d = web::get_json(&format!("https://www.jiosaavn.com/api.php?__call=webapi.get&token={}&type=song&cc=in&_marker=0&_format=json", enc(&token)), &[]).await?;
+                    parse_jiosaavn(&d, input.trim())?
+                }
+                Ref::Short { .. } => unreachable!("resolved above"),
+            };
+            let tracks = out["tracks"].as_array_mut().ok_or_else(|| Error::not_found("songs"))?;
+            if tracks.is_empty() {
+                return Err(Error::not_found("songs"));
+            }
+            if tracks.len() > MAX_ITEMS {
+                tracks.truncate(MAX_ITEMS);
+                out["truncated"] = true.into();
+            }
+            Ok(out)
+        }
+
+        // The embed page lists a track itself or the songs of an album or playlist
+        async fn spotify(kind: &str, id: &str) -> Result<Value> {
+            parse_spotify_embed(kind, id, &web::get(&format!("https://open.spotify.com/embed/{kind}/{id}"), &[]).await?)
+        }
+
+        pub fn parse_spotify_embed(kind: &str, id: &str, html: &str) -> Result<Value> {
+            let start = html.find("<script id=\"__NEXT_DATA__\"").ok_or_else(|| Error::upstream("Spotify: embed page without data"))?;
+            let data: Value = web::between(&html[start..], ">", "</script>").and_then(|d| serde_json::from_str(d).ok()).ok_or_else(|| Error::upstream("Spotify: embed page without data"))?;
+            let e = &data["props"]["pageProps"]["state"]["data"]["entity"];
+            let name = e["name"].as_str().filter(|_| e["type"] == kind).ok_or_else(|| Error::not_found(kind))?;
+            let secs = |v: &Value| v.as_u64().map(|ms| ms / 1000);
+            let tracks = if kind == "track" {
+                vec![item(name, e["artists"][0]["name"].as_str().unwrap_or(""), None, secs(&e["duration"]), None, Some(&format!("https://open.spotify.com/track/{id}")))]
+            } else {
+                e["trackList"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|t| {
+                        let tid = t["uri"].as_str()?.strip_prefix("spotify:track:")?;
+                        Some(item(t["title"].as_str()?, t["subtitle"].as_str().unwrap_or(""), None, secs(&t["duration"]), None, Some(&format!("https://open.spotify.com/track/{tid}"))))
+                    })
+                    .collect()
+            };
+            Ok(list(name, None, tracks, false))
+        }
+
+        // api.deezer.com: public, with ISRCs
+        async fn deezer(kind: &str, id: &str) -> Result<Value> {
+            let head = web::get_json(&format!("https://api.deezer.com/{kind}/{id}"), &[]).await?;
+            if !head["error"].is_null() {
+                return Err(Error::not_found(kind));
+            }
+            let fallback_album = (kind == "album").then(|| head["title"].as_str().unwrap_or(""));
+            let to_item = |t: &Value| {
+                let album = t["album"]["title"].as_str().or(fallback_album);
+                item(t["title"].as_str().unwrap_or(""), t["artist"]["name"].as_str().unwrap_or(""), album, t["duration"].as_u64().filter(|d| *d > 0), t["isrc"].as_str(), t["link"].as_str())
+            };
+            if kind == "track" {
+                return Ok(list(head["title"].as_str().unwrap_or(""), head["album"]["cover_xl"].as_str().map(String::from), vec![to_item(&head)], false));
+            }
+            let mut tracks = Vec::new();
+            let mut next = Some(format!("https://api.deezer.com/{kind}/{id}/tracks?limit=100"));
+            while tracks.len() < MAX_ITEMS
+                && let Some(url) = next.take()
+            {
+                let page = web::get_json(&url, &[]).await?;
+                tracks.extend(page["data"].as_array().into_iter().flatten().map(to_item));
+                next = page["next"].as_str().filter(|n| n.starts_with("https://api.deezer.com/")).map(String::from);
+            }
+            let cover = head["picture_xl"].as_str().or(head["cover_xl"].as_str()).map(String::from);
+            Ok(list(head["title"].as_str().unwrap_or(""), cover, tracks, next.is_some()))
+        }
+
+        // Playlist page (first 100 videos, the rest loads in the browser) and oEmbed for one video
+        async fn youtube(playlist: bool, id: &str) -> Result<Value> {
+            if !playlist {
+                let o = web::get_json(&format!("https://www.youtube.com/oembed?format=json&url={}", enc(&format!("https://www.youtube.com/watch?v={id}"))), &[]).await?;
+                let title = o["title"].as_str().unwrap_or("");
+                let t = video_item(title, o["author_name"].as_str().unwrap_or(""), id, None);
+                return Ok(list(title, o["thumbnail_url"].as_str().map(String::from), vec![t], false));
+            }
+            let html = web::get(&format!("https://www.youtube.com/playlist?list={id}"), &[]).await?;
+            let data = web::between(&html, "var ytInitialData = ", ";</script>").ok_or_else(|| Error::upstream("YouTube: playlist page without data"))?;
+            Ok(parse_youtube_playlist(&serde_json::from_str(data).map_err(|e| Error::upstream(format!("YouTube: {e}")))?))
+        }
+
+        /// Video title and channel as a track: "Artist - Title" titles stay whole, `lookup` finds both parts in it.
+        fn video_item(title: &str, channel: &str, id: &str, dur: Option<u64>) -> Value {
+            let mut t = item(title, channel.strip_suffix(" - Topic").unwrap_or(channel), None, dur, None, Some(&format!("https://music.youtube.com/watch?v={id}")));
+            t["ytId"] = id.into();
+            t
+        }
+
+        /// "3:55" or "1:02:03" in seconds.
+        fn clock(text: &str) -> Option<u64> {
+            let parts: Vec<&str> = text.split(':').collect();
+            let ok = (2..=3).contains(&parts.len()) && !parts[0].is_empty() && parts[0].chars().all(|c| c.is_ascii_digit()) && parts[1..].iter().all(|p| p.len() == 2 && p.chars().all(|c| c.is_ascii_digit()));
+            ok.then(|| parts.iter().fold(0, |s, p| s * 60 + p.parse::<u64>().unwrap_or(0)))
+        }
+
+        fn walk<'a>(o: &'a Value, visit: &mut dyn FnMut(&'a Value), depth: u32) {
+            if depth > 40 {
+                return;
+            }
+            match o {
+                Value::Object(m) => {
+                    visit(o);
+                    m.values().for_each(|v| walk(v, visit, depth + 1));
+                }
+                Value::Array(a) => {
+                    visit(o);
+                    a.iter().for_each(|v| walk(v, visit, depth + 1));
+                }
+                _ => {}
+            }
+        }
+
+        pub fn parse_youtube_playlist(data: &Value) -> Value {
+            let mut tracks = Vec::new();
+            walk(
+                data,
+                &mut |o| {
+                    let v = &o["lockupViewModel"];
+                    let Some(id) = v["contentId"].as_str().filter(|_| v["contentType"] == "LOCKUP_CONTENT_TYPE_VIDEO") else { return };
+                    let m = &v["metadata"]["lockupMetadataViewModel"];
+                    let channel = m["metadata"]["contentMetadataViewModel"]["metadataRows"][0]["metadataParts"][0]["text"]["content"].as_str().unwrap_or("");
+                    let mut time = None;
+                    walk(&v["contentImage"], &mut |x| time = time.or(x["thumbnailBadgeViewModel"]["text"].as_str()), 0);
+                    if let Some(title) = m["title"]["content"].as_str() {
+                        tracks.push(video_item(title, channel, id, time.and_then(clock)));
+                    }
+                },
+                0,
+            );
+            let mut more = false;
+            walk(&data["contents"], &mut |o| more |= o.get("continuationItemRenderer").is_some() || o.get("continuationItemViewModel").is_some(), 0);
+            let cover = data["microformat"]["microformatDataRenderer"]["thumbnail"]["thumbnails"].as_array().and_then(|a| a.last()).and_then(|t| t["url"].as_str()).map(String::from);
+            list(data["metadata"]["playlistMetadataRenderer"]["title"].as_str().unwrap_or("YouTube"), cover, tracks, more)
+        }
+
+        // Albums and songs from the iTunes lookup API, playlists from the page's data
+        async fn apple(kind: &str, id: &str, country: &str) -> Result<Value> {
+            if kind == "playlist" {
+                return parse_apple_playlist(&web::get(&format!("https://music.apple.com/{country}/playlist/x/{id}"), &[]).await?);
+            }
+            let extra = if kind == "album" { "&entity=song&limit=200" } else { "" };
+            let r = web::get_json(&format!("https://itunes.apple.com/lookup?id={id}&country={country}{extra}"), &[]).await?;
+            let all = r["results"].as_array().cloned().unwrap_or_default();
+            let songs: Vec<&Value> = all.iter().filter(|t| t["wrapperType"] == "track" && t["kind"] == "song").collect();
+            let head = all.iter().find(|x| x["wrapperType"] == "collection").or(songs.first().copied()).ok_or_else(|| Error::not_found(kind))?;
+            let tracks = songs
+                .iter()
+                .map(|t| {
+                    let link = t["trackViewUrl"].as_str().map(|l| l.split("&uo=").next().unwrap_or(l));
+                    let dur = t["trackTimeMillis"].as_f64().map(|ms| (ms / 1000.0).round() as u64);
+                    item(t["trackName"].as_str().unwrap_or(""), t["artistName"].as_str().unwrap_or(""), t["collectionName"].as_str(), dur, None, link)
+                })
+                .collect();
+            let title = head[if kind == "song" { "trackName" } else { "collectionName" }].as_str().unwrap_or("");
+            Ok(list(title, head["artworkUrl100"].as_str().map(|u| u.replace("100x100", "600x600")), tracks, false))
+        }
+
+        pub fn parse_apple_playlist(html: &str) -> Result<Value> {
+            let ld: Value = web::between(html, "<script id=schema:music-playlist type=\"application/ld+json\">", "</script>").and_then(|s| serde_json::from_str(s).ok()).unwrap_or_default();
+            let data: Option<Value> = web::between(html, "<script type=\"application/json\" id=\"serialized-server-data\">", "</script>").and_then(|s| serde_json::from_str(s).ok());
+            let (Some(data), Some(name)) = (data, ld["name"].as_str()) else { return Err(Error::upstream("Apple Music: playlist page without data")) };
+            let mut tracks = Vec::new();
+            walk(
+                &data,
+                &mut |o| {
+                    if o["id"].as_str().is_some_and(|i| i.starts_with("track-lockup"))
+                        && let Some(title) = o["title"].as_str()
+                    {
+                        let dur = o["duration"].as_f64().map(|ms| (ms / 1000.0).round() as u64);
+                        tracks.push(item(title, o["artistName"].as_str().unwrap_or(""), o["tertiaryLinks"][0]["title"].as_str(), dur, None, o["contentDescriptor"]["url"].as_str()));
+                    }
+                },
+                0,
+            );
+            let num = ld["numTracks"].as_u64().or(ld["numTracks"].as_str().and_then(|n| n.parse().ok())).unwrap_or(0);
+            let truncated = num > tracks.len() as u64;
+            Ok(list(name, web::between(html, "<meta property=\"og:image\" content=\"", "\"").map(String::from), tracks, truncated))
+        }
+
+        pub fn parse_soundcloud(html: &str) -> Result<Value> {
+            let hydration: Value = web::between(html, "window.__sc_hydration = ", ";</script>").and_then(|s| serde_json::from_str(s).ok()).unwrap_or_default();
+            let main = hydration.as_array().into_iter().flatten().find(|h| h["hydratable"] == "playlist" || h["hydratable"] == "sound").map(|h| &h["data"]).ok_or_else(|| Error::not_found("songs"))?;
+            // shortcut: a set's page has full data only for its first ~5 tracks, the rest are bare IDs that need
+            // SoundCloud's internal API (client_id); the list is marked truncated.
+            let all: Vec<&Value> = if main["kind"] == "track" { vec![main] } else { main["tracks"].as_array().into_iter().flatten().collect() };
+            let tracks: Vec<Value> = all
+                .into_iter()
+                .filter(|t| t["title"].is_string() && t["permalink_url"].is_string())
+                .map(|t| {
+                    let pm = &t["publisher_metadata"];
+                    let ms = t["full_duration"].as_f64().filter(|d| *d > 0.0).or(t["duration"].as_f64());
+                    let artist = pm["artist"].as_str().filter(|s| !s.is_empty()).or(t["user"]["username"].as_str()).unwrap_or("");
+                    item(t["title"].as_str().unwrap_or(""), artist, pm["album_title"].as_str(), ms.map(|ms| (ms / 1000.0).round() as u64), pm["isrc"].as_str(), t["permalink_url"].as_str())
+                })
+                .collect();
+            let truncated = main["kind"] == "playlist" && main["track_count"].as_u64().unwrap_or(0) > tracks.len() as u64;
+            Ok(list(main["title"].as_str().unwrap_or(""), main["artwork_url"].as_str().map(|u| u.replace("-large.", "-t500x500.")), tracks, truncated))
+        }
     }
 
     /// Unix seconds as an ISO 8601 UTC time.
